@@ -1,0 +1,20 @@
+{
+  "name": "local-artifact-cache",
+  "version": "1.0.0",
+  "private": true,
+  "description": "有容量上限、支持发行版撤回的多进程本地产物缓存（SQLite 持久化）",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "npm run build && node --experimental-sqlite --test --test-reporter=spec dist/test/*.test.js",
+    "test": "node scripts/run-tests.mjs",
+    "cache": "node --experimental-sqlite dist/src/cli.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.0",
+    "typescript": "^5.9.0"
+  }
+}
