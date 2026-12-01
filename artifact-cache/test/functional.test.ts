@@ -162,9 +162,9 @@ describe('发行版撤回', () => {
     const good = client.get('good');
     assert.equal(good.hit, true);
 
-    // 撤回条目尚未清理，仍占容量并计入统计。
+    // 失效条目尚未清理，仍占容量并计入统计。
     const stats = client.stats();
-    assert.equal(stats.revokedEntryCount, 1);
+    assert.equal(stats.staleEntryCount, 1);
     assert.ok(stats.usedBytes >= 1024 + 2048);
     assert.deepEqual(stats.revokedDistros, ['gcc-12']);
     assertAccounting(dir, client);
@@ -205,31 +205,167 @@ describe('发行版撤回', () => {
     client.close();
   });
 
-  it('重复撤回返回 false；unrevoke 后关联条目恢复可读（条目未被回收时）', () => {
-    const dir = `${tempDir}/revoke-unrevoke`;
+  it('重复撤回返回 false；撤回是幂等的，不会重复推进代次', () => {
+    const dir = `${tempDir}/revoke-idempotent`;
     const client = CacheClient.open(dir, { capacityBytes: 1 << 20 });
     client.publish('k', readFileSync(fixture('payload-a.bin')), ['gcc-12']);
     assert.equal(client.revoke('gcc-12'), true);
     assert.equal(client.revoke('gcc-12'), false);
     assert.equal(client.get('k').hit, false);
-    assert.equal(client.unrevoke('gcc-12'), true);
-    assert.equal(client.get('k').hit, true);
-    assert.equal(client.unrevoke('gcc-12'), false);
+    assert.deepEqual(client.stats().revokedDistros, ['gcc-12']);
     client.close();
   });
 
-  it('reclaimRevoked 只回收污染条目，有效条目不受影响', () => {
+  it('重新启用后旧条目与旧构建依旧失效，只有启用后的新构建可发布（含覆盖原键）', () => {
+    const dir = `${tempDir}/reenable-generation`;
+    const body = readFileSync(fixture('payload-a.bin'));
+    const client = CacheClient.open(dir, { capacityBytes: 1 << 20 });
+    client.publish('k', body, ['gcc-12']);
+    client.revoke('gcc-12');
+
+    // 撤回确认后：读取未命中、发布被拒且不触发淘汰。
+    const revokedRead = client.get('k');
+    assert.equal(revokedRead.hit, false);
+    if (!revokedRead.hit) assert.equal(revokedRead.reason, 'revoked');
+    assert.throws(
+      () => client.publish('other', body, ['gcc-12']),
+      (err: unknown) => err instanceof CacheError && err.reason === 'REVOKED_DISTRO',
+    );
+    assert.equal(client.stats().entryCount, 1);
+
+    // 维护者重新启用同名发行版。
+    assert.equal(client.unrevoke('gcc-12'), true);
+    // 撤回清单清空，但重新启用前留存的产物仍然失效（代次已前进）。
+    assert.deepEqual(client.stats().revokedDistros, []);
+    assert.equal(client.stats().staleEntryCount, 1);
+    const staleRead = client.get('k');
+    assert.equal(staleRead.hit, false);
+    if (!staleRead.hit) assert.equal(staleRead.reason, 'revoked');
+
+    // 只有本次启用之后开工的构建才能用它发布，并可以覆盖原键。
+    const republish = client.publish('k', body, ['gcc-12']);
+    assert.deepEqual(republish.evictedKeys, ['k']); // 覆盖的是失效旧条目
+    const fresh = client.get('k');
+    assert.equal(fresh.hit, true);
+    if (fresh.hit) {
+      assert.ok(fresh.body.equals(body));
+      assert.deepEqual(fresh.distros, ['gcc-12']);
+    }
+    assert.equal(client.stats().staleEntryCount, 0);
+    assertAccounting(dir, client);
+    client.close();
+  });
+
+  it('重新启用后再次撤回：启用代次发布的新构建也随即失效，再启用后又需要更新的构建', () => {
+    const dir = `${tempDir}/revoke-cycle`;
+    const body = readFileSync(fixture('payload-a.bin'));
+    const client = CacheClient.open(dir, { capacityBytes: 1 << 20 });
+    client.publish('k', body, ['gcc-12']); // 代次 0
+    client.revoke('gcc-12'); // 代次 1（撤回）
+    client.unrevoke('gcc-12'); // 代次 2（启用）
+    client.publish('k', body, ['gcc-12']); // 盖章代次 2，有效
+    assert.equal(client.get('k').hit, true);
+
+    client.revoke('gcc-12'); // 代次 3（再次撤回）：代次 2 的构建也变失效
+    assert.deepEqual(client.stats().revokedDistros, ['gcc-12']);
+    const afterSecondRevoke = client.get('k');
+    assert.equal(afterSecondRevoke.hit, false);
+    if (!afterSecondRevoke.hit) assert.equal(afterSecondRevoke.reason, 'revoked');
+
+    client.unrevoke('gcc-12'); // 代次 4（再次启用）
+    assert.deepEqual(client.stats().revokedDistros, []);
+    // 旧构建仍失效，必须重新构建。
+    assert.equal(client.get('k').hit, false);
+    client.publish('k', body, ['gcc-12']); // 盖章代次 4
+    assert.equal(client.get('k').hit, true);
+
+    // unrevoke 幂等：未撤回/已启用时返回 false。
+    assert.equal(client.unrevoke('gcc-12'), false);
+    assert.equal(client.unrevoke('never-touched'), false);
+    assertAccounting(dir, client);
+    client.close();
+  });
+
+  it('发布只检查实际依赖的发行版：无关撤回不阻止发布，任一依赖撤回都拒绝', () => {
+    const dir = `${tempDir}/dependency-check`;
+    const body = readFileSync(fixture('payload-a.bin'));
+    const client = CacheClient.open(dir, { capacityBytes: 1 << 20 });
+    client.revoke('gcc-12');
+
+    // 不依赖被撤回发行版的发布照常成功。
+    const ok = client.publish('fine', body, ['gcc-14', 'ld-2.41']);
+    assert.equal(ok.sha256.length, 64);
+    assert.equal(client.get('fine').hit, true);
+
+    // 多个依赖中只要有一个当前撤回即拒绝，且不淘汰任何条目。
+    const before = client.stats();
+    assert.throws(
+      () => client.publish('blocked', body, ['gcc-14', 'gcc-12']),
+      (err: unknown) => err instanceof CacheError && err.reason === 'REVOKED_DISTRO',
+    );
+    assert.deepEqual(client.stats(), before);
+    assert.equal(client.get('blocked').hit, false);
+
+    // 重新启用后该依赖可用于新发布。
+    client.unrevoke('gcc-12');
+    client.publish('blocked', body, ['gcc-14', 'gcc-12']);
+    assert.equal(client.get('blocked').hit, true);
+    client.close();
+  });
+
+  it('一个条目依赖多个发行版时，任一发行版的维护事件都会使其失效', () => {
+    const dir = `${tempDir}/multi-distro-stale`;
+    const body = readFileSync(fixture('payload-a.bin'));
+    const client = CacheClient.open(dir, { capacityBytes: 1 << 20 });
+    client.publish('combo', body, ['gcc-14', 'ld-2.41']);
+    assert.equal(client.get('combo').hit, true);
+
+    client.revoke('ld-2.41');
+    assert.equal(client.get('combo').hit, false);
+    client.unrevoke('ld-2.41');
+    // 重新启用不会让旧条目复活。
+    assert.equal(client.get('combo').hit, false);
+    assert.equal(client.stats().staleEntryCount, 1);
+
+    // 回收只删除这个失效条目。
+    const reclaimed = client.reclaimRevoked();
+    assert.deepEqual(reclaimed, ['combo']);
+    assert.equal(client.stats().staleEntryCount, 0);
+    assert.equal(client.stats().entryCount, 0);
+    client.close();
+  });
+
+  it('reclaimRevoked 只回收失效条目，有效条目不受影响', () => {
     const dir = `${tempDir}/revoke-reclaim`;
     const client = CacheClient.open(dir, { capacityBytes: 1 << 20 });
     client.publish('bad1', readFileSync(fixture('payload-a.bin')), ['gcc-12']);
     client.publish('bad2', readFileSync(fixture('payload-b.bin')), ['gcc-12', 'gcc-11']);
     client.publish('good', readFileSync(fixture('payload-c.bin')), ['gcc-14']);
-    client.revoke('gcc-11'); // 只污染 bad2
+    client.revoke('gcc-11'); // 只让 bad2 失效
     const keys = client.reclaimRevoked().sort();
     assert.deepEqual(keys, ['bad2']);
     assert.equal(client.get('bad1').hit, true);
     assert.equal(client.get('bad2').hit, false);
     assert.equal(client.get('good').hit, true);
+    assertAccounting(dir, client);
+    client.close();
+  });
+
+  it('撤回后重新启用再 reclaim：旧失效条目被删除，新代次条目保留', () => {
+    const dir = `${tempDir}/reenable-reclaim`;
+    const body = readFileSync(fixture('payload-a.bin'));
+    const client = CacheClient.open(dir, { capacityBytes: 1 << 20 });
+    client.publish('old', body, ['gcc-12']);
+    client.revoke('gcc-12');
+    client.unrevoke('gcc-12');
+    client.publish('new', body, ['gcc-12']); // 新代次，有效
+    assert.equal(client.get('old').hit, false);
+    assert.equal(client.get('new').hit, true);
+
+    const reclaimed = client.reclaimRevoked();
+    assert.deepEqual(reclaimed, ['old']);
+    assert.equal(client.get('old').hit, false); // 已删除 → not_found
+    assert.equal(client.get('new').hit, true);
     assertAccounting(dir, client);
     client.close();
   });

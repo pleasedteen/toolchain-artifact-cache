@@ -7,7 +7,7 @@
  *   node --experimental-sqlite dist/src/cli.js put    <缓存目录> <key> <文件路径> --distro ID [--distro ID ...]
  *   node --experimental-sqlite dist/src/cli.js get    <缓存目录> <key> <输出文件路径>
  *   node --experimental-sqlite dist/src/cli.js revoke <缓存目录> <distro>
- *   node --experimental-sqlite dist/src/cli.js unrevoke <缓存目录> <distro>
+ *   node --experimental-sqlite dist/src/cli.js unrevoke <缓存目录> <distro>（重新启用，旧产物仍失效）
  *   node --experimental-sqlite dist/src/cli.js reclaim <缓存目录>
  *   node --experimental-sqlite dist/src/cli.js stats  <缓存目录>
  *   node --experimental-sqlite dist/src/cli.js resize <缓存目录> --capacity-bytes N
@@ -69,7 +69,7 @@ function usage(): string {
     '  put        发布产物: put <目录> <key> <正文文件> --distro ID [--distro ID ...]',
     '  get        读取产物: get <目录> <key> <输出文件>（未命中退出码 3）',
     '  revoke     撤回发行版: revoke <目录> <distro>',
-    '  unrevoke   解除撤回: unrevoke <目录> <distro>',
+    '  unrevoke   重新启用同名发行版: unrevoke <目录> <distro>（旧代次产物仍失效）',
     '  reclaim    立即回收所有含撤回发行版的条目',
     '  stats      查看容量与条目统计',
     '  resize     修改容量上限: resize <目录> --capacity-bytes N',
@@ -135,8 +135,8 @@ function main(): void {
       case 'unrevoke': {
         const distro = positional[2];
         if (!distro) throw new CacheError('INVALID_ARGUMENT', 'unrevoke 需要 <distro>');
-        const removed = client.unrevoke(distro);
-        printJson({ ok: true, distro, removed });
+        const reactivated = client.unrevoke(distro);
+        printJson({ ok: true, distro, reactivated });
         return;
       }
       case 'reclaim': {

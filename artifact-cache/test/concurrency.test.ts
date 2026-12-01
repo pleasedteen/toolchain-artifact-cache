@@ -10,7 +10,8 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdirSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { CacheClient, CacheError } from '../src/cache.js';
 import {
   fixture,
@@ -299,6 +300,299 @@ describe('重开缓存', () => {
   });
 });
 
+describe('跨进程的撤回与重新启用（发布 / 读取 / 回收）', () => {
+  const cliPath = join(DIST_ROOT, 'src', 'cli.js');
+
+  function cli(args: string[]): { code: number; stdout: string; stderr: string } {
+    const res = spawnSync(
+      process.execPath,
+      ['--experimental-sqlite', cliPath, ...args],
+      { encoding: 'utf8', timeout: 30_000 },
+    );
+    return { code: res.status ?? -1, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
+  }
+
+  /** 每一步都由独立 OS 进程执行，验证状态经 SQLite 持久化跨进程、跨重开生效。 */
+  it('撤回→未命中/拒发不淘汰→重新启用→仅新构建可发布（含覆盖）→回收只删失效条目', () => {
+    const dir = `${tempDir}/xproc-lifecycle`;
+    const distro = 'gcc-13.2.0';
+
+    // 进程 1：建库并发布旧构建产物。
+    let r = runWorker('workers/publish-worker.js', [
+      dir, 'artifact', fixture('payload-a.bin'), distro,
+    ]);
+    assert.equal(r.code, 0, r.stderr);
+
+    // 进程 2：维护者确认撤回。
+    r = runWorker('workers/revoke-worker.js', [dir, distro]);
+    assert.equal(r.code, 0, r.stderr);
+    const revokeOut = JSON.parse(r.stdout.trim().split('\n').pop()!) as { newlyRevoked: boolean };
+    assert.equal(revokeOut.newlyRevoked, true);
+
+    // 进程 3：读取未命中（revoked），且条目仍留存占容量。
+    r = runWorker('workers/get-worker.js', [dir, 'artifact']);
+    assert.equal(r.code, 3);
+    assert.match(r.stdout, /"reason":"revoked"/);
+
+    // 进程 4：依赖该发行版的发布被拒（退出码 4），不触发淘汰。
+    r = runWorker('workers/publish-worker.js', [
+      dir, 'rejected', fixture('payload-b.bin'), distro,
+    ]);
+    assert.equal(r.code, 4);
+    let client = CacheClient.open(dir);
+    assert.equal(client.stats().entryCount, 1, '被拒发布不得淘汰或新增条目');
+    assert.equal(client.get('rejected').hit, false);
+    client.close();
+
+    // 进程 5：维护者重新启用同名发行版。
+    r = runWorker('workers/unrevoke-worker.js', [dir, distro]);
+    assert.equal(r.code, 0, r.stderr);
+    const unrevokeOut = JSON.parse(r.stdout.trim().split('\n').pop()!) as { reactivated: boolean };
+    assert.equal(unrevokeOut.reactivated, true);
+
+    // 进程 6：重新启用已确认并持久化（撤回清单清空），但旧构建/留存产物仍失效。
+    client = CacheClient.open(dir);
+    assert.deepEqual(client.stats().revokedDistros, []);
+    assert.equal(client.stats().staleEntryCount, 1);
+    client.close();
+    r = runWorker('workers/get-worker.js', [dir, 'artifact']);
+    assert.equal(r.code, 3);
+    assert.match(r.stdout, /"reason":"revoked"/);
+
+    // 进程 7：启用后开工的新构建可以发布，并覆盖原键（旧失效条目被同键覆盖删除）。
+    r = runWorker('workers/publish-worker.js', [
+      dir, 'artifact', fixture('payload-a.bin'), distro,
+    ]);
+    assert.equal(r.code, 0, r.stderr);
+    const pubOut = JSON.parse(r.stdout.trim().split('\n').pop()!) as {
+      ok: boolean;
+      result: { evictedKeys: string[] };
+    };
+    assert.equal(pubOut.ok, true);
+    assert.deepEqual(pubOut.result.evictedKeys, ['artifact']);
+
+    // 进程 8：新构建读取命中；此时没有失效条目。
+    const outFile = join(tempDir, 'xproc-out.bin');
+    r = runWorker('workers/get-worker.js', [dir, 'artifact', outFile]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok(readFileSync(outFile).equals(readFileSync(fixture('payload-a.bin'))));
+    client = CacheClient.open(dir);
+    assert.equal(client.stats().staleEntryCount, 0);
+    assert.equal(client.stats().entryCount, 1);
+    client.close();
+
+    // 白盒：事件流水只增不删，盖在新关联上的代次等于最新代次。
+    const raw = openRawDb(dir);
+    try {
+      const events = (raw
+        .prepare('SELECT revoked_seq, is_revoke FROM revoked_distros WHERE distro = ? ORDER BY revoked_seq')
+        .all(distro) as { revoked_seq: number; is_revoke: number }[]).map((row) => ({
+        revoked_seq: row.revoked_seq,
+        is_revoke: row.is_revoke,
+      }));
+      assert.deepEqual(events, [
+        { revoked_seq: 1, is_revoke: 1 }, // 撤回
+        { revoked_seq: 2, is_revoke: 0 }, // 重新启用
+      ]);
+      const link = raw
+        .prepare('SELECT revoke_seq FROM entry_distros WHERE distro = ?')
+        .get(distro) as { revoke_seq: number };
+      assert.equal(link.revoke_seq, 2, '新构建必须盖上启用后的最新代次');
+      const latest = raw
+        .prepare('SELECT gen, is_revoke FROM distro_latest WHERE distro = ?')
+        .get(distro) as { gen: number; is_revoke: number };
+      assert.equal(latest.gen, 2);
+      assert.equal(latest.is_revoke, 0);
+    } finally {
+      raw.close();
+    }
+  });
+
+  it('多进程经历两个撤回/启用周期，且回收按失效关联只删失效条目', () => {
+    const dir = `${tempDir}/xproc-cycle`;
+    const distro = 'clang-18';
+
+    let r = runWorker('workers/publish-worker.js', [
+      dir, 'gen0', fixture('payload-a.bin'), distro,
+    ]);
+    assert.equal(r.code, 0, r.stderr);
+
+    // 第一个周期：撤回 -> 启用 -> 新构建（另一键，保留 gen0 失效条目）。
+    r = runWorker('workers/revoke-worker.js', [dir, distro]);
+    assert.equal(r.code, 0, r.stderr);
+    r = runWorker('workers/unrevoke-worker.js', [dir, distro]);
+    assert.equal(r.code, 0, r.stderr);
+    r = runWorker('workers/publish-worker.js', [
+      dir, 'gen2', fixture('payload-b.bin'), distro,
+    ]);
+    assert.equal(r.code, 0, r.stderr);
+
+    // 第二个周期：再次撤回 -> 再次启用。gen2 也随之失效，且启用后仍失效。
+    r = runWorker('workers/revoke-worker.js', [dir, distro]);
+    assert.equal(r.code, 0, r.stderr);
+    r = runWorker('workers/unrevoke-worker.js', [dir, distro]);
+    assert.equal(r.code, 0, r.stderr);
+
+    let client = CacheClient.open(dir);
+    assert.deepEqual(client.stats().revokedDistros, []);
+    assert.equal(client.stats().staleEntryCount, 2, '两代旧构建都应失效');
+    assert.equal(client.get('gen0').hit, false);
+    assert.equal(client.get('gen2').hit, false);
+    client.close();
+
+    // 启用后的新构建发布成功（不回收，空间充足），旧条目继续留存但失效。
+    r = runWorker('workers/publish-worker.js', [
+      dir, 'gen4', fixture('payload-c.bin'), distro,
+    ]);
+    assert.equal(r.code, 0, r.stderr);
+
+    // 回收由独立进程执行，只按失效关联删除 gen0/gen2，gen4 保留可读。
+    r = cli(['reclaim', dir]);
+    assert.equal(r.code, 0, r.stderr);
+    const reclaimOut = JSON.parse(r.stdout) as { reclaimedKeys: string[] };
+    assert.deepEqual(reclaimOut.reclaimedKeys.sort(), ['gen0', 'gen2']);
+
+    client = CacheClient.open(dir);
+    assert.equal(client.get('gen0').hit, false);
+    assert.equal(client.get('gen2').hit, false);
+    assert.equal(client.get('gen4').hit, true);
+    assert.equal(client.stats().entryCount, 1);
+    assert.equal(client.stats().staleEntryCount, 0);
+    client.close();
+  });
+
+  it('跨进程发布只校验实际依赖：无关撤回不拦截，任一依赖撤回即拒，启用后恢复', () => {
+    const dir = `${tempDir}/xproc-deps`;
+    const bad = 'risky';
+    const good = 'safe';
+
+    let r = runWorker('workers/publish-worker.js', [
+      dir, 'multi', fixture('payload-a.bin'), good, bad,
+    ]);
+    assert.equal(r.code, 0, r.stderr);
+    r = runWorker('workers/publish-worker.js', [
+      dir, 'clean', fixture('payload-a.bin'), good,
+    ]);
+    assert.equal(r.code, 0, r.stderr);
+
+    r = runWorker('workers/revoke-worker.js', [dir, bad]);
+    assert.equal(r.code, 0, r.stderr);
+
+    // 不依赖 bad 的发布照常成功。
+    r = runWorker('workers/publish-worker.js', [
+      dir, 'clean2', fixture('payload-a.bin'), good,
+    ]);
+    assert.equal(r.code, 0, r.stderr);
+    // 依赖 bad（多依赖之一）的发布被拒。
+    r = runWorker('workers/publish-worker.js', [
+      dir, 'blocked', fixture('payload-b.bin'), good, bad,
+    ]);
+    assert.equal(r.code, 4);
+
+    r = runWorker('workers/unrevoke-worker.js', [dir, bad]);
+    assert.equal(r.code, 0, r.stderr);
+    // 启用后新构建可以使用 bad 发布。
+    r = runWorker('workers/publish-worker.js', [
+      dir, 'blocked', fixture('payload-b.bin'), good, bad,
+    ]);
+    assert.equal(r.code, 0, r.stderr);
+
+    const client = CacheClient.open(dir);
+    assert.equal(client.get('blocked').hit, true);
+    // multi 是撤回前的旧构建，重新启用后仍失效。
+    assert.equal(client.get('multi').hit, false);
+    client.close();
+  });
+});
+
+describe('schema v1 -> v2 升级：存量撤回记录升级后仍有效', () => {
+  it('旧库重开自动迁移：撤回状态保留、旧条目失效、启用后仅新构建可用', () => {
+    const dir = `${tempDir}/migrate-v1`;
+    mkdirSync(dir, { recursive: true });
+    const body = readFileSync(fixture('payload-a.bin'));
+    const sha256 = createHash('sha256').update(body).digest('hex');
+    const now = Date.now();
+
+    // 手工构造一个 schema v1 库（v1 表结构：revoked_distros 只存当前撤回集合）。
+    const legacy = new DatabaseSync(join(dir, 'cache.sqlite'));
+    legacy.exec('PRAGMA journal_mode=WAL');
+    legacy.exec(`
+      CREATE TABLE meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        schema_version INTEGER NOT NULL,
+        capacity_bytes INTEGER NOT NULL CHECK (capacity_bytes > 0),
+        used_bytes INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        cache_key TEXT NOT NULL UNIQUE,
+        body BLOB NOT NULL,
+        body_size INTEGER NOT NULL CHECK (body_size > 0),
+        body_sha256 TEXT NOT NULL,
+        published_at INTEGER NOT NULL,
+        last_used_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE entry_distros (
+        entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+        distro TEXT NOT NULL,
+        PRIMARY KEY (entry_id, distro)
+      ) STRICT;
+      CREATE INDEX idx_entry_distros_distro ON entry_distros(distro, entry_id);
+      CREATE TABLE revoked_distros (
+        distro TEXT PRIMARY KEY,
+        revoked_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE TRIGGER trg_entries_ai AFTER INSERT ON entries BEGIN
+        UPDATE meta SET used_bytes = used_bytes + NEW.body_size WHERE id = 1;
+      END;
+      CREATE TRIGGER trg_entries_ad AFTER DELETE ON entries BEGIN
+        UPDATE meta SET used_bytes = used_bytes - OLD.body_size WHERE id = 1;
+      END;
+      INSERT INTO meta (id, schema_version, capacity_bytes, used_bytes) VALUES (1, 1, 1048576, 0);
+    `);
+    const ins = legacy
+      .prepare(
+        'INSERT INTO entries (cache_key, body, body_size, body_sha256, published_at, last_used_at) ' +
+          'VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run('old-artifact', body, body.length, sha256, now, now);
+    legacy
+      .prepare('INSERT INTO entry_distros (entry_id, distro) VALUES (?, ?)')
+      .run(Number(ins.lastInsertRowid), 'gcc-12');
+    legacy.prepare('INSERT INTO revoked_distros (distro, revoked_at) VALUES (?, ?)').run('gcc-12', now);
+    legacy.close();
+
+    // 用新客户端重开：自动迁移，存量撤回继续生效。
+    const client = CacheClient.open(dir);
+    assert.deepEqual(client.stats().revokedDistros, ['gcc-12']);
+    assert.equal(client.stats().staleEntryCount, 1);
+    const got = client.get('old-artifact');
+    assert.equal(got.hit, false);
+    if (!got.hit) assert.equal(got.reason, 'revoked');
+
+    // 撤回状态下新发布仍被拒。
+    assert.throws(
+      () => client.publish('x', body, ['gcc-12']),
+      (err: unknown) => err instanceof CacheError && err.reason === 'REVOKED_DISTRO',
+    );
+
+    // 重新启用后旧条目仍失效，新构建可覆盖原键并命中。
+    assert.equal(client.unrevoke('gcc-12'), true);
+    assert.equal(client.get('old-artifact').hit, false);
+    client.publish('old-artifact', body, ['gcc-12']);
+    const fresh = client.get('old-artifact');
+    assert.equal(fresh.hit, true);
+    if (fresh.hit) assert.ok(fresh.body.equals(body));
+    client.close();
+
+    // 再次重开：迁移结果持久，视图/代次判定不依赖迁移过程。
+    const reopened = CacheClient.open(dir);
+    assert.deepEqual(reopened.stats().revokedDistros, []);
+    assert.equal(reopened.get('old-artifact').hit, true);
+    reopened.close();
+  });
+});
+
 describe('CLI 冒烟测试', () => {
   const cliPath = join(DIST_ROOT, 'src', 'cli.js');
   const cacheDir = `${tempDir}/cli`;
@@ -312,7 +606,7 @@ describe('CLI 冒烟测试', () => {
     return { code: res.status ?? -1, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
   }
 
-  it('init/put/get/revoke/stats 全链路可用', () => {
+  it('init/put/get/revoke/unrevoke/reclaim/stats 全链路可用', () => {
     let r = cli(['init', cacheDir, '--capacity-bytes', '65536']);
     assert.equal(r.code, 0, r.stderr);
 
@@ -334,7 +628,29 @@ describe('CLI 冒烟测试', () => {
 
     r = cli(['stats', cacheDir]);
     assert.equal(r.code, 0, r.stderr);
-    const stats = JSON.parse(r.stdout) as { revokedDistros: string[] };
-    assert.deepEqual(stats.revokedDistros, ['gcc-13']);
+    const statsRevoked = JSON.parse(r.stdout) as { revokedDistros: string[]; staleEntryCount: number };
+    assert.deepEqual(statsRevoked.revokedDistros, ['gcc-13']);
+    assert.equal(statsRevoked.staleEntryCount, 1);
+
+    // 重新启用：撤回清单清空，但旧产物依旧失效。
+    r = cli(['unrevoke', cacheDir, 'gcc-13']);
+    assert.equal(r.code, 0, r.stderr);
+    const unrevokeResult = JSON.parse(r.stdout) as { reactivated: boolean };
+    assert.equal(unrevokeResult.reactivated, true);
+    r = cli(['get', cacheDir, 'artifact-x', outFile]);
+    assert.equal(r.code, 3, '重新启用不复活旧产物');
+
+    // 启用后的新构建覆盖原键后重新命中。
+    r = cli(['put', cacheDir, 'artifact-x', fixture('payload-a.bin'), '--distro', 'gcc-13', '--distro', 'ld-2.41']);
+    assert.equal(r.code, 0, r.stderr);
+    r = cli(['get', cacheDir, 'artifact-x', outFile]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok(readFileSync(outFile).equals(readFileSync(fixture('payload-a.bin'))));
+
+    // reclaim 在没有失效条目时返回空清单。
+    r = cli(['reclaim', cacheDir]);
+    assert.equal(r.code, 0, r.stderr);
+    const reclaimResult = JSON.parse(r.stdout) as { reclaimedKeys: string[] };
+    assert.deepEqual(reclaimResult.reclaimedKeys, []);
   });
 });

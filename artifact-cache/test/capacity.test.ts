@@ -129,7 +129,7 @@ describe('容量上限与 LRU 淘汰', () => {
     client.revoke('bad');
     const stats = client.stats();
     assert.equal(stats.usedBytes, 2048); // 撤回但未清理，仍计入
-    assert.equal(stats.revokedEntryCount, 1);
+    assert.equal(stats.staleEntryCount, 1);
 
     // 发布 2048：2048+2048 > 3000；先回收 tainted -> 1024+2048=3072 仍超 -> 淘汰 ok
     const pub = client.publish('new', B(), ['good']);
